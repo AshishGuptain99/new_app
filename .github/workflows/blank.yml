@@ -1,0 +1,353 @@
+# new_app.py
+from datetime import datetime, timedelta
+from typing import Dict, Any, Optional
+
+import pandas as pd
+import streamlit as st
+import yfinance as yf
+import plotly.graph_objects as go
+from nsepython import nse_optionchain_scrapper, nse_get_index_quote
+
+# ------------------ PAGE CONFIG ------------------ #
+st.set_page_config(page_title="NSE/BSE Options Dashboard",
+                   layout="wide", page_icon="📈")
+
+# ------------------ STYLES ------------------ #
+CSS = """
+<style>
+:root {
+  --bg: #ffffff;
+  --text: #111111;
+  --muted: #666666;
+  --green: #0a7b34;
+  --red: #b00020;
+  --amber: #8a6d00;
+}
+.stApp { background: var(--bg); color: var(--text); }
+.small { color: var(--muted); font-size: 12px; }
+.badge {
+  display:inline-block; padding:2px 8px; border-radius:999px;
+  font-size:12px; font-weight:600;
+}
+.badge.green { background:#e6f6ec; color:var(--green); }
+.badge.red { background:#fde7ea; color:var(--red); }
+.badge.amber { background:#fff7e0; color:var(--amber); }
+</style>
+"""
+st.markdown(CSS, unsafe_allow_html=True)    
+
+# ------------------ HELPERS ------------------ #
+def badge(text: str) -> str:
+    cls = "amber"
+    if text == "Bullish":
+        cls = "green"
+    elif text == "Bearish":
+        cls = "red"
+    return f'<span class="badge {cls}">{text}</span>'
+
+def fmt(val) -> str:
+    return f"{val:.2f}" if isinstance(val, (int, float)) else "-"
+
+def now_ts():
+    return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+# ------------------ DATA FETCHERS ------------------ #
+@st.cache_data(ttl=5)
+def fetch_nifty_quote() -> Dict[str, Any]:
+    try:
+        # Try NSE first
+        q = nse_get_index_quote("NIFTY 50")
+        return {
+            "ltp": fmt(float(q.get("last", q.get("lastPrice")))),
+            "prev_close": fmt(float(q.get("previousClose", 0))),
+            "open": fmt(float(q.get("open", 0))),
+            "high": fmt(float(q.get("high", 0))),
+            "low": fmt(float(q.get("low", 0))),
+            "source": "nsepython"
+        }
+    except Exception:
+        # Fallback to Yahoo
+        t = yf.Ticker("^NSEI")
+        hist_intraday = t.history(period="1d", interval="1m")
+        if hist_intraday.empty:
+            return {"error": "No intraday data"}
+        # Safely get yesterday's close if available
+        hist_2d = t.history(period="2d")
+        if len(hist_2d) >= 2:
+            yclose_val = hist_2d.Close.iloc[-2]
+        else:
+            yclose_val = hist_2d.Close.iloc[0]
+        return {
+            "ltp": fmt(hist_intraday["Close"].iloc[-1]),
+            "prev_close": fmt(yclose_val),
+            "open": fmt(hist_intraday["Open"].iloc[0]),
+            "high": fmt(hist_intraday["High"].iloc[0]),
+            "low": fmt(hist_intraday["Low"].iloc[0]),
+            "source": "yfinance"
+        }
+        
+@st.cache_data(ttl=5)
+def fetch_sensex_quote() -> Dict[str, Any]:
+    try:
+        # Sensex via Yahoo
+        t = yf.Ticker("^BSESN")
+        hist_intraday = t.history(period="1d", interval="1m")
+        if hist_intraday.empty:
+            return {"error": "No intraday data"}
+        # Safely get yesterday's close if available
+        hist_2d = t.history(period="2d")
+        if len(hist_2d) >= 2:
+            yclose_val = hist_2d.Close.iloc[-2]
+        else:
+            yclose_val = hist_2d.Close.iloc[0]
+        return {
+            "ltp": fmt(hist_intraday["Close"].iloc[-1]),
+            "prev_close": fmt(yclose_val),
+            "open": fmt(hist_intraday["Open"].iloc[0]),
+            "high": fmt(hist_intraday["High"].iloc[0]),
+            "low": fmt(hist_intraday["Low"].iloc[0]),
+            "source": "yfinance"
+        }
+    except Exception as e:
+        return {"error": str(e)}
+        
+@st.cache_data(ttl=5)
+def fetch_nifty_option_chain() -> Dict[str, Any]:
+    try:
+        oc = nse_optionchain_scrapper("NIFTY")
+        data = oc.get("records",{}).get("data",oc.get("filtered",{}).get("data",[]))
+        ce_oi=pe_oi=ce_chg=pe_chg=0
+        for row in data:
+            ce,pe = row.get("CE"),row.get("PE")
+            if ce:
+                ce_oi += ce.get("openInterest",0) or 0
+                ce_chg += ce.get("changeinOpenInterest",0) or 0
+            if pe:
+                pe_oi += pe.get("openInterest",0) or 0
+                pe_chg += pe.get("changeinOpenInterest",0) or 0
+        pcr = (pe_oi/ce_oi) if ce_oi else None
+        return {
+            "total_ce_oi": fmt(ce_oi),
+            "total_pe_oi": fmt(pe_oi),
+            "total_ce_chg": fmt(ce_chg),
+            "total_pe_chg": fmt(pe_chg),
+            "pcr": fmt(pcr) if pcr is not None else "-"
+        }
+    except Exception as e:
+        return {"error": str(e)}
+
+@st.cache_data(ttl=3600)
+def compute_weekly_pivots(symbol: str, ticker: str) -> Dict[str, Any]:
+    t = yf.Ticker(ticker)
+    df = t.history(period="30d", interval="1d")
+    today = datetime.now()
+    monday_this = today - timedelta(days=today.weekday())
+    friday_prev = monday_this - timedelta(days=3)
+    monday_prev = monday_this - timedelta(days=7)
+    wk = df[(df.index.date >= monday_prev.date()) & (df.index.date <= friday_prev.date())]
+    if wk.empty: wk = df.tail(5)
+    H,L,C,O = wk["High"].max(),wk["Low"].min(),wk["Close"].iloc[-1],wk["Open"].iloc[0]
+    P = (H+L+C)/3.0
+    R1,S1 = 2*P-L, 2*P-H
+    R2,S2 = P+(H-L), P-(H-L)
+    return {k: fmt(v) if isinstance(v,(int,float)) else v for k,v in {
+        "symbol":symbol, "week_range":[wk.index.min().strftime("%Y-%m-%d"), wk.index.max().strftime("%Y-%m-%d")],
+        "open":O,"high":H,"low":L,"close":C,"pivot":P,"r1":R1,"s1":S1,"r2":R2,"s2":S2
+    }.items()}
+
+# ------------------ LOGIC ------------------ #
+def decide_bias(nifty_q: Dict[str, Any],
+                oc: Dict[str, Any],
+                prev_pcr: Optional[float]):
+    pcr_str = oc.get("pcr", "-")
+    pcr_val = None if pcr_str == "-" else float(pcr_str)
+    trend = None
+    if pcr_val is not None and prev_pcr is not None:
+        trend = "rising" if pcr_val > prev_pcr else "falling" if pcr_val < prev_pcr else "flat"
+    bias = "Neutral"
+    reason = []
+    try:
+        ltp = float(nifty_q["ltp"]) if nifty_q.get("ltp") not in (None, "-") else None
+        prev_close = float(nifty_q["prev_close"]) if nifty_q.get("prev_close") not in (None, "-") else None
+    except Exception:
+        ltp, prev_close = None, None
+
+    if pcr_val is not None and ltp is not None and prev_close is not None:
+        if pcr_val >= 1.0 and trend == "rising" and ltp >= prev_close:
+            bias = "Bullish"; reason.append("PCR ≥ 1.0 rising; Price ≥ Prev Close")
+        elif pcr_val <= 0.7 and trend == "falling" and ltp < prev_close:
+            bias = "Bearish"; reason.append("PCR ≤ 0.7 falling; Price < Prev Close")
+        else:
+            reason.append("Mixed signals")
+    else:
+        reason.append("PCR/price unavailable")
+
+    suggested = "Standby / Wait"
+    if bias == "Bullish":
+        suggested = "Consider Call bias"
+    elif bias == "Bearish":
+        suggested = "Consider Put bias"
+
+    return {
+        "bias": bias,
+        "reason": "; ".join(reason),
+        "pcr": pcr_val,
+        "suggested": suggested
+    }
+
+def plot_weekly_levels(symbol: str, ticker: str, wk: Dict[str, Any]):
+    if not wk or "error" in wk:
+        st.warning(f"Weekly levels unavailable for {symbol}")
+        return
+    # Fetch last ~10 trading days to show context
+    t = yf.Ticker(ticker)
+    df = t.history(period="20d", interval="1d").tail(7)
+    if df.empty:
+        st.warning(f"No OHLC data for {symbol}")
+        return
+
+    fig = go.Figure(data=[
+        go.Candlestick(
+            x=df.index,
+            open=df['Open'], high=df['High'],
+            low=df['Low'], close=df['Close'],
+            name=symbol
+        )
+    ])
+
+    # Add pivot lines
+    levels = {
+        "Pivot": float(wk["pivot"]),
+        "R1": float(wk["r1"]), "S1": float(wk["s1"]),
+        "R2": float(wk["r2"]), "S2": float(wk["s2"])
+    }
+    colors = {"Pivot": "blue", "R1": "green", "S1": "red", "R2": "darkgreen", "S2": "darkred"}
+    for name, val in levels.items():
+        fig.add_hline(y=val, line_dash="dash", line_color=colors[name], annotation_text=name)
+
+    fig.update_layout(
+        title=f"{symbol} Weekly Pivots",
+        xaxis_title="Date", yaxis_title="Price",
+        template="plotly_white", height=450, margin=dict(l=10, r=10, t=40, b=10)
+    )
+    st.plotly_chart(fig, use_container_width=True)
+
+# ------------------ STATE ------------------ #
+if "last_bias" not in st.session_state:
+    st.session_state.last_bias = None
+if "last_pcr" not in st.session_state:
+    st.session_state.last_pcr = None
+
+# ------------------ HEADER ------------------ #
+top_left, top_right = st.columns([0.75, 0.25])
+with top_left:
+    st.markdown("## NSE/BSE Options Dashboard")
+with top_right:
+    st.markdown(f"<div class='small' style='text-align:right;'>Auto-update: 5s • Last update: {now_ts()}</div>", unsafe_allow_html=True)
+
+# ------------------ SMOOTHER REFRESH VIA PLACEHOLDER ------------------ #
+placeholder = st.empty()
+
+def render():
+    nifty_quote = fetch_nifty_quote()
+    sensex_quote = fetch_sensex_quote()
+    oc = fetch_nifty_option_chain()
+
+    decision = decide_bias(nifty_quote, oc if oc and "error" not in oc else {}, st.session_state.last_pcr)
+
+    # toast on bias change
+    if st.session_state.last_bias is not None and decision["bias"] != st.session_state.last_bias:
+        st.toast(f'Bias changed: {decision["bias"]} — {decision["reason"]}', icon="🔔")
+    st.session_state.last_bias = decision["bias"]
+    st.session_state.last_pcr = decision["pcr"]
+
+    with placeholder.container():
+        c1, c2, c3, c4 = st.columns(4)
+        with c1:
+            st.markdown("### Nifty 50")
+            st.write(f"Last traded: {nifty_quote.get('ltp','-')}")
+            st.write(f"Prev close: {nifty_quote.get('prev_close','-')}")
+            st.write(f"Open: {nifty_quote.get('open','-')}")
+            st.write(f"High: {nifty_quote.get('high','-')}")
+            st.write(f"Low: {nifty_quote.get('low','-')}")
+            st.caption(f"Source: {nifty_quote.get('source','-')}")
+
+        with c2:
+            st.markdown("### Sensex")
+            st.write(f"Last traded: {sensex_quote.get('ltp','-')}")
+            st.write(f"Prev close: {sensex_quote.get('prev_close','-')}")
+            st.write(f"Open: {sensex_quote.get('open','-')}")
+            st.write(f"High: {sensex_quote.get('high','-')}")
+            st.write(f"Low: {sensex_quote.get('low','-')}")
+            st.caption(f"Source: {sensex_quote.get('source','-')}")
+
+        with c3:
+            st.markdown("### Nifty options pulse")
+            if oc and "error" not in oc:
+                dfp = pd.DataFrame(
+                    {
+                        "Metric": ["PCR (total OI)", "Total CE OI", "Total PE OI", "Δ CE OI", "Δ PE OI"],
+                        "Value": [oc.get("pcr","-"), oc.get("total_ce_oi","-"), oc.get("total_pe_oi","-"),
+                                  oc.get("total_ce_chg","-"), oc.get("total_pe_chg","-")]
+                    }
+                )
+                st.table(dfp)
+            else:
+                st.warning(f"Option chain unavailable: {oc.get('error') if oc else 'unknown'}")
+
+        with c4:
+            st.markdown("### Decision")
+            st.markdown(badge(decision["bias"]), unsafe_allow_html=True)
+            st.write(f"Why: {decision['reason']}")
+            st.write(f"Suggested: {decision['suggested']}")
+            st.caption("Use strict risk controls.")
+
+        st.markdown("---")
+        st.markdown("### Weekly support & resistance")
+
+        n_wk = compute_weekly_pivots("NIFTY 50", "^NSEI")
+        s_wk = compute_weekly_pivots("SENSEX", "^BSESN")
+
+        left, right = st.columns(2)
+        with left:
+            st.subheader("Nifty 50")
+            if n_wk and "week_range" in n_wk:
+                n_df = pd.DataFrame([{
+                    "Week": " → ".join(n_wk["week_range"]),
+                    "Open": n_wk["open"], "High": n_wk["high"], "Low": n_wk["low"], "Close": n_wk["close"],
+                    "Pivot": n_wk["pivot"], "R1": n_wk["r1"], "S1": n_wk["s1"], "R2": n_wk["r2"], "S2": n_wk["s2"],
+                }])
+                st.table(n_df)
+                plot_weekly_levels("NIFTY 50", "^NSEI", n_wk)
+            else:
+                st.warning("Weekly levels unavailable for Nifty")
+
+        with right:
+            st.subheader("Sensex")
+            if s_wk and "week_range" in s_wk:
+                s_df = pd.DataFrame([{
+                    "Week": " → ".join(s_wk["week_range"]),
+                    "Open": s_wk["open"], "High": s_wk["high"], "Low": s_wk["low"], "Close": s_wk["close"],
+                    "Pivot": s_wk["pivot"], "R1": s_wk["r1"], "S1": s_wk["s1"], "R2": s_wk["r2"], "S2": s_wk["s2"],
+                }])
+                st.table(s_df)
+                plot_weekly_levels("SENSEX", "^BSESN", s_wk)
+            else:
+                st.warning("Weekly levels unavailable for Sensex")
+
+        st.caption("Pivots: P=(H+L+C)/3; R1=2P−L; S1=2P−H; R2=P+(H−L); S2=P−(H−L).")
+
+# Initial render
+render()
+
+# Lightweight 5s update loop without full page reload
+# Streamlit reruns the script when widgets/state change; we mimic a soft refresh by re-calling render
+# via an invisible countdown using st.experimental_rerun inside a timer-like pattern.
+import time as _t
+if "last_tick" not in st.session_state:
+    st.session_state.last_tick = _t.time()
+
+# trigger a soft refresh every ~5s
+if _t.time() - st.session_state.last_tick >= 5:
+    st.session_state.last_tick = _t.time()
+    render()
